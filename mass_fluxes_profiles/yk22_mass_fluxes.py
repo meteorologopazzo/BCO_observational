@@ -7,12 +7,12 @@ from scipy.optimize import root_scalar
 from metpy.units import units
 
 import sys
-sys.path.append("/work/mh1498/m301248/TCO_data/COARE-algorithm/Python/COARE3.5/") 
-import meteo
+# sys.path.append("/work/mh1498/m301248/TCO_data/COARE-algorithm/Python/COARE3.5/") 
+# import meteo
 
 
 ## what is the reference layer to compute mixed layer AVERAGED quantities?
-mixed_avg_levels   = slice(200, 500)
+mixed_avg_levels   = slice(200, 400)
 
 ref_bl_hgt = 500.      # m
 ref_bl_density = 1.    # kg / m3
@@ -29,7 +29,29 @@ Rd = 287.
 cp = 1004. # j / kg K
 Lv = 2.5e6 # J/kg
 g = 9.81   # m/s2
-  
+
+
+
+# q_sat related functions
+B = 17.502 # 1
+C = 240.97 # °C
+epsilon = 0.622
+    
+def e_sat(t):
+    # t in K
+    e_sat0 = 6.1121 # hPa
+    return e_sat0 * np.exp( B*(t-273.15) / (C+(t-273.15) ))
+
+def q_sat(t,p):
+    # t in K
+    # p in hPa  
+    return epsilon*e_sat(t)/(p-e_sat(t))
+    
+def dq_sat_dt(t,p):
+    # t in K
+    # p in hPa 
+    return epsilon*e_sat(t)*p*B*C/((p-e_sat(t))**2*(C+(t-273.15))**2)
+
  
 
 
@@ -120,7 +142,7 @@ def properties_from_profile(profile, mixed_avg_levels, entrainment_levels, downd
     thetaD = xr.DataArray(thetaD, dims=[vert_dim], coords={vert_dim:cd_levels, "p_cd": (vert_dim, p_cd)})
     thetaD = thetaD.rename({vert_dim:"height_cd"})
 
-    qD = CD_sat_frac*(meteo.qsea((thetaD)-273.15 , sfc_p)/1e3)
+    qD = CD_sat_frac*(q_sat((thetaD)-273.15 , sfc_p))
     qD = xr.DataArray(qD, dims=[vert_dim], coords={vert_dim:cd_levels, "p_cd": (vert_dim, p_cd)})
     qD = qD.rename({vert_dim:"height_cd"})
 
@@ -185,7 +207,60 @@ def solve_qTh_equations(profile_props, shf, lhf, RNet, Fa_q, Fa_th):
 
 
 
-######  mass fluxes computation for generic profile, following YK22  #######
-def compute_BL_height(profile):
-    ''' to implement with criterion on MSE '''
-    return 500.
+def props_and_uncertainties_from_profile(ds, dofs, mixed_levels, entrainment_levels, downdraft_levels, CD_sat_frac, vert_dim, time_dim):
+    ds_mean = ds.mean(dim=time_dim)
+
+    mse_mean = (cp*ds_mean["ta"] + Lv*ds_mean["q"] + g*ds_mean[vert_dim]).sel({vert_dim:downdraft_levels})
+    mse_std  = (cp*ds["ta"] + Lv*ds["q"] + g*ds[vert_dim]).sel({vert_dim:downdraft_levels}).std(dim=time_dim) / np.sqrt(dofs)  # taking the standard error here
+    p_mean = ds_mean["p"].sel({vert_dim:downdraft_levels}).values/100.  ## hPa
+    sfc_p = 1000*np.ones_like(p_mean)
+
+    cd_levels = ds_mean[vert_dim].sel({vert_dim:downdraft_levels}).values
+
+    thetaD = (vectorized_theta_root( sfc_p , mse_mean, sat_frac=CD_sat_frac))
+    qD = CD_sat_frac*q_sat(thetaD, sfc_p)
+
+    # uncertainty on thetaD to be estimated from the variability of MSE
+    # dq*_dTheta \approx dq*_dT
+    u_thetaD = (mse_std / ( cp + Lv*dq_sat_dt(thetaD, p_mean) ))
+    u_qD     = dq_sat_dt(thetaD, p_mean) * u_thetaD
+
+    thetaD = xr.DataArray(thetaD, dims=[vert_dim], coords={vert_dim:cd_levels, "p_cd": (vert_dim, p_mean)})
+    thetaD = thetaD.rename({vert_dim:"height_cd"})
+    qD = xr.DataArray(qD, dims=[vert_dim], coords={vert_dim:cd_levels, "p_cd": (vert_dim, p_mean)})
+    qD = qD.rename({vert_dim:"height_cd"})
+
+    u_thetaD = xr.DataArray(u_thetaD, dims=[vert_dim], coords={vert_dim:cd_levels, "p_cd": (vert_dim, p_mean)})
+    u_thetaD = u_thetaD.rename({vert_dim:"height_cd"})
+    u_qD = xr.DataArray(u_qD, dims=[vert_dim], coords={vert_dim:cd_levels, "p_cd": (vert_dim, p_mean)})
+    u_qD = u_qD.rename({vert_dim:"height_cd"})
+
+
+    # same for entrainment
+    theta_out = ds_mean.theta.sel({vert_dim:entrainment_levels})  #.rename({vert_dim:"height_e"})
+    u_theta_out = ds.theta.sel({vert_dim:entrainment_levels}).std(dim=time_dim) / np.sqrt(dofs)
+    theta_bl  = ds_mean.theta.sel({vert_dim:mixed_levels}).mean(dim = vert_dim) #.rename({vert_dim:"height_e"})
+    u_theta_bl = ds.theta.sel({vert_dim:mixed_levels}).mean(dim = vert_dim).std(dim=time_dim) / np.sqrt(dofs)
+
+    q_out = ds_mean.q.sel({vert_dim:entrainment_levels})  #.rename({vert_dim:"height_e"})
+    u_q_out = ds.q.sel({vert_dim:entrainment_levels}).std(dim=time_dim) / np.sqrt(dofs)
+    q_bl  = ds_mean.q.sel({vert_dim:mixed_levels}).mean(dim = vert_dim) #.rename({vert_dim:"height_e"})
+    u_q_bl = ds.q.sel({vert_dim:mixed_levels}).mean(dim = vert_dim).std(dim=time_dim) / np.sqrt(dofs)
+
+
+    return xr.Dataset(
+        dict(
+            thetaD=thetaD,
+            u_thetaD=u_thetaD,
+            qD=qD,
+            u_qD=u_qD,
+            theta_out=theta_out,
+            u_theta_out=u_theta_out,
+            theta_bl=theta_bl,
+            u_theta_bl=u_theta_bl,
+            q_out=q_out,
+            u_q_out=u_q_out,
+            q_bl=q_bl,
+            u_q_bl=u_q_bl
+        )
+        )
