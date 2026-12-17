@@ -47,7 +47,18 @@ for x in [ax[0,0], ax[1,0]]:
     x.set_ylabel(r"Rainfall rate / $\rm mm ~ h^{-1}$")
 
 #%%
-def get_rain_events(wxt, time_sel, threshold=0.1):
+def get_rain_events(wxt, time_sel, min_intensity=0.1, min_duration=1/60):
+    '''
+    input:
+    - wxt from catalog
+    - time_sel = slice obj, time window
+    - min_intensity = minimum rain rate (mm/hr)
+    - min_duration = minimum duration (hr)
+
+    output:
+    - pandas dataframe with start, end, duration and cumulated precipitation of the event
+    '''
+
     if time_sel is None:
         rr = wxt.rain_intensity
     else:
@@ -56,7 +67,7 @@ def get_rain_events(wxt, time_sel, threshold=0.1):
     if rr.chunks is not None:
         rr = rr.compute()
 
-    mask_rainy = rr > threshold
+    mask_rainy = rr > min_intensity
     group_id = (mask_rainy != mask_rainy.shift(time=1)).cumsum("time")
 
     cleanSeries = []
@@ -68,12 +79,13 @@ def get_rain_events(wxt, time_sel, threshold=0.1):
             duration = end - start
             duration_hr = pd.Timedelta(duration) / pd.Timedelta(hours=1)
 
-            cleanSeries.append({"start": start,\
-                                   "end": end, \
-                                   "duration_hr": duration_hr, \
-                                   "precipitation_mm": float((rr_g * 10 / 3600).sum("time")),
-                                   }
-                                       )
+            if duration_hr > min_duration:
+                cleanSeries.append({"start": start,\
+                                    "end": end, \
+                                    "duration_hr": duration_hr, \
+                                    "precipitation_mm": float((rr_g * 10 / 3600).sum("time")),
+                                    }
+                                        )
 
     return pd.DataFrame(cleanSeries)
 
@@ -172,7 +184,8 @@ df_rain_jfas = rainy_events_per_month(wxt, [1,2,8,9])
 
 #%%
 import calendar 
-
+color_map = {"Jan": "orange", "Feb": "tab:orange", \
+             "Aug": "tab:blue", "Sep": "mediumslateblue", }
 
 #############  total_precipitation  ##############
 
@@ -188,7 +201,7 @@ pivot = (
 pivot.columns = [calendar.month_abbr[m] for m in pivot.columns]
 
 fig, ax = plt.subplots(figsize=(8, 4))
-pivot.plot.bar(ax=ax, rot=0, width=0.8)
+pivot.plot.bar(ax=ax, rot=0, width=0.8, color=color_map)
 ax.set_xlabel("Year")
 ax.set_ylabel("Total precipitation / mm")
 ax.legend(title="Month")
@@ -210,7 +223,7 @@ pivot = (
 pivot.columns = [calendar.month_abbr[m] for m in pivot.columns]
 
 fig, ax = plt.subplots(figsize=(8, 4))
-pivot.plot.bar(ax=ax, rot=0, width=0.8)
+pivot.plot.bar(ax=ax, rot=0, width=0.8, color=color_map)
 ax.set_xlabel("Year")
 ax.set_ylabel("total events")
 ax.legend(title="Month")
@@ -232,9 +245,160 @@ pivot = (
 pivot.columns = [calendar.month_abbr[m] for m in pivot.columns]
 
 fig, ax = plt.subplots(figsize=(8, 4))
-pivot.plot.bar(ax=ax, rot=0, width=0.8)
+pivot.plot.bar(ax=ax, rot=0, width=0.8, color=color_map)
 ax.set_xlabel("Year")
 ax.set_ylabel("# events / day")
+ax.set_title("mean events per day (> 1 minute, > 0.1 mm/hr)")
 ax.legend(title="Month")
 ax.grid(axis="y", alpha=0.3)
+
+
+
+
+
+# %%
+# ridgeline plot for duration
+from scipy.stats import gaussian_kde
+
+
+def build_kde_ridgeline_rainDurationMonth(df, var):  # var = duration_hr
+    # stack all events, tagged with their month key ("YYYY-MM")
+    ev = pd.concat(
+        [e.assign(month=k) for k, e in df["rain_events"].items() if len(e)],
+        ignore_index=True,
+    )
+
+    ev = ev[ev[var] > 0]
+    ev["x"] = np.log10(ev[var]*60)  # minutes
+
+    # one density per month (skip months with too few events for a KDE)
+    xgrid = np.linspace(ev.x.min(), ev.x.max(), 300)
+    dens = {
+        m: gaussian_kde(g.x)(xgrid)
+        for m, g in ev.groupby("month") if len(g) >= 5
+    }
+
+    overlap = 1.8
+    ymax = max(d.max() for d in dens.values())
+    colors = plt.cm.viridis(np.linspace(0, 1, len(dens)))
+
+    fig, ax = plt.subplots(figsize=(7, 0.6 * len(dens) + 2))
+    n = len(dens)
+    for i, (m, d) in enumerate(dens.items()):
+        base = n - i                         # earliest month at the top
+        y = d / ymax * overlap
+        ax.fill_between(xgrid, base, base + y, color=colors[i], alpha=0.85, zorder=i)
+        ax.plot(xgrid, base + y, color="k", lw=0.8, zorder=i)
+
+    ax.set_yticks(range(n, 0, -1))
+    ax.set_yticklabels(dens.keys())
+    xt = np.arange(np.floor(xgrid[0]), np.ceil(xgrid[-1]) + 1)
+    ax.set_xticks(xt)
+    ax.set_xticklabels([f"{10**t:g}" for t in xt])
+    ax.set_xlabel("Event duration (min)")
+    ax.spines[["top", "right", "left"]].set_visible(False)
+    fig.tight_layout()
+
+
+build_kde_ridgeline_rainDurationMonth(df_rain_jfas, var="duration_hr")
+
+# %%
+def kde_rainEvents_duration(df, var, ax, color):
+    ev = df.copy()
+    ev["x"] = np.log10(ev[var]*60)  # minutes
+    xgrid = np.linspace(ev.x.min(), ev.x.max(), 300)
+    kde = gaussian_kde(ev.x)
+    dens = kde(xgrid)
+
+    ax.plot(xgrid, dens, color=color)
+    # ax.set_yticklabels(dens.keys())
+    ax.set_ylabel("KDE density")
+    xt = np.arange(np.floor(xgrid[0]), np.ceil(xgrid[-1]) + 1)
+    ax.set_xticks(xt)
+    ax.set_xticklabels([f"{10**t:g}" for t in xt])
+    ax.set_xlabel("Event duration / min")
+    ax.set_title("KDE distirbutions of rainy events duration in campaigns")
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.spines[["left", "bottom"]].set_position(("outward", 10))
+
+fig, ax = plt.subplots(1,1)
+kde_rainEvents_duration(rainy_events_eurec4a,  "duration_hr", ax=ax, color="orange")
+kde_rainEvents_duration(rainy_events_orcestra, "duration_hr", ax=ax, color="blue")
+
+
+#%%
+
+## looking at year-wise statistics
+
+def rainy_events_per_year(wxt):
+    '''
+    input:
+        -wxt: wxt from catalog
+        -months: list of integers
+    output:
+        - datatframe with monthly statistics
+    '''
+    ds = wxt.copy()  #sel(time=wxt.time.dt.month.isin(months))
+    ym = ds.time.dt.strftime("%Y")
+
+    all_events = {}
+
+    for key, ds_m in ds.groupby(ym):
+        rain_ev = get_rain_events(ds_m, time_sel=None)
+        all_events[key] = {"nan_points":ds_m.rain_intensity.isnull().sum().values,
+                           "nan_days":ds_m.rain_intensity.isnull().sum().values / (24*3600/10),
+                           "rain_events":rain_ev,
+                           "total_events":len(rain_ev),
+                           "events_per_day":len(rain_ev) / ((ds_m.time.values[-1] - ds_m.time.values[0]) / np.timedelta64(1, 'D')),
+                           "total_precipitation":rain_ev.precipitation_mm.sum()}
+
+    return pd.DataFrame(all_events).T
+
+rainy_events_perYear = rainy_events_per_year(wxt)
+
+
+def build_kde_ridgeline_rainDurationYear(df, var):  # var = duration_hr
+    # stack all events, tagged with their month key ("YYYY")
+    ev = pd.concat(
+        [e.assign(year=k) for k, e in df["rain_events"].items() if len(e)],
+        ignore_index=True,
+    )
+
+    ev = ev[ev[var] > 0]
+    ev["x"] = np.log10(ev[var]*60)  # minutes
+
+    # one density per month (skip months with too few events for a KDE)
+    xgrid = np.linspace(ev.x.min(), ev.x.max(), 300)
+    dens = {
+        m: gaussian_kde(g.x)(xgrid)
+        for m, g in ev.groupby("year") if len(g) >= 5
+    }
+
+    overlap = 1.8
+    ymax = max(d.max() for d in dens.values())
+    colors = plt.cm.viridis(np.linspace(0, 1, len(dens)))
+
+    fig, ax = plt.subplots(figsize=(7, 0.6 * len(dens) + 2))
+    n = len(dens)
+    for i, (m, d) in enumerate(dens.items()):
+        base = n - i                         # earliest year at the top
+        y = d / ymax * overlap
+        ax.fill_between(xgrid, base, base + y, color=colors[i], alpha=0.85, zorder=i)
+        ax.plot(xgrid, base + y, color="k", lw=0.8, zorder=i)
+
+    ax.set_yticks(range(n, 0, -1))
+    ax.set_yticklabels(dens.keys())
+    xt = np.arange(np.floor(xgrid[0]), np.ceil(xgrid[-1]) + 1)
+    ax.set_xticks(xt)
+    ax.set_xticklabels([f"{10**t:g}" for t in xt])
+    ax.set_xlabel("Event duration (min)")
+    ax.spines[["top", "right", "left"]].set_visible(False)
+    fig.tight_layout()
+
+build_kde_ridgeline_rainDurationYear(rainy_events_perYear, var="duration_hr")
+
+# %%
+
+#########################   OPENING CLOUD MASK DATA   #########################
+
 
